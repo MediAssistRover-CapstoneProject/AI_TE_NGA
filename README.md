@@ -93,7 +93,15 @@ xác định được hướng cơ thể. Nếu chân bị gập/che hoặc các
 gây nhập nhằng, chuỗi quan sát được khởi tạo lại.
 Khi ban đầu chỉ có hai hông rõ trong ảnh, vị trí hông vẫn được theo dõi để
 nhận ra giai đoạn hạ xuống. Hướng ngang được kiểm tra khi phần thân/chân đủ rõ
-trong ảnh tiếp theo. Bản thuật toán có mã `yolov8n-pose-fall-v5`.
+trong ảnh tiếp theo. Bản thuật toán có mã `yolov8n-pose-fall-v6`.
+
+Khi hông bị che, một khung người tách biệt có thể cung cấp hai điểm để Pi
+đo RGB-D ở cẳng chân, vai–khuỷu, hoặc vai–đầu. Góc nhìn dọc theo cẳng chân
+được xét khi còn đủ điểm đáng tin. Tư thế thân trên cần thêm bằng chứng từ
+hướng đầu. Server theo dõi cùng đoạn cơ thể qua nhiều ảnh. Trong MOVE tuần tra,
+Pi kiểm tra độ cao trong hệ `base_footprint` trước khi yêu cầu giữ bánh để quan sát.
+Sau khi đứng yên, Pi cần hai mẫu depth khác nhau cùng người để gửi nghi ngờ
+cho staff. Khi thiếu phép chiếu sang map, tọa độ bệnh nhân có thể để trống.
 
 Người hướng chân về camera có thể tạo `floor_candidate` sau một lượt quan
 sát liên tục. Đây chỉ là đề nghị đo depth, không phải `suspected_fall` từ RGB.

@@ -391,13 +391,13 @@ def test_end_on_body_is_a_depth_candidate_only_and_never_an_rgb_fall():
             batch.detections = [dict(pose_index=0,bbox=[.4,.5,.2,.49],confidence=.9)]
             return batch
 
-    model = Model();service = FallService(model)
+    model = Model();service = FallService(model, observation_confirm_seconds=1.)
     with BytesIO() as stream, Image.new('RGB',(640,480)) as frame:
         frame.save(stream,format='JPEG');jpeg=stream.getvalue()
     results = [service.observe('end-on',jpeg,10+i*.25,1000+i*.25) for i in range(10)]
     assert not any(r['suspected_fall'] for r in results)
-    assert not any('floor_candidate' in r for r in results[:8])
-    candidate = results[8]['floor_candidate']
+    assert not any('floor_candidate' in r for r in results[:4])
+    candidate = results[4]['floor_candidate']
     assert candidate['person']['keypoint_roles'] == ['hip','ankle']
     assert candidate['ground_confirmation_required'] and not candidate['visual_review_eligible']
     model.missing=True
@@ -406,6 +406,11 @@ def test_end_on_body_is_a_depth_candidate_only_and_never_an_rgb_fall():
     assert 'floor_candidate' not in service.observe('end-on',jpeg,13.25,1003.25)
     moving = [service.observe('moving-end-on',jpeg,20+i*.25,2000+i*.25,True) for i in range(10)]
     assert not any('floor_candidate' in r or r['suspected_fall'] for r in moving)
+    assert not any('moving_floor_candidate' in r for r in moving[:4])
+    probe = moving[4]['moving_floor_candidate']
+    assert probe['person']['keypoint_roles'] == ['hip','ankle']
+    assert probe['moving_probe']['continuous_duration_sec'] >= 1.
+    assert 'observation_candidate' not in moving[4]
 
 
 def test_shared_ground_anchors_keep_identity_and_reject_occlusion():

@@ -27,7 +27,7 @@ from fall_detector import (BODY_JOINTS, MultiPersonFallTracker, center_point,
                            visible_hips, visible_image_point)
 
 
-ALGORITHM = "yolov8n-pose-fall-v5"
+ALGORITHM = "yolov8n-pose-fall-v6"
 MAX_FRAME_BYTES = 256 * 1024
 MAX_FRAME_EDGE = 640
 MODEL_EDGE = 416
@@ -35,7 +35,7 @@ MAX_SESSIONS = 8
 SESSION_IDLE_SECONDS = 30
 MAX_FRAME_GAP_SECONDS = 1
 MIN_SEPARATION_NORMALIZED = .12
-LOGGER = logging.getLogger("fall_ai")
+LOGGER = logging.getLogger("uvicorn.error").getChild("fall_ai")
 # COCO pose indices mapped to the landmark indices FallDetector consumes.
 LANDMARKS = {5: 11, 6: 12, 11: 23, 12: 24, 13: 25, 14: 26, 15: 27, 16: 28}
 
@@ -49,6 +49,67 @@ class PoseBatch(list):
     def __init__(self):
         super().__init__()
         self.detections = []
+
+
+def partial_body_segments(keypoints, bbox, pad, size):
+    """Propose real joints from one detection for RGB-D verification."""
+    if max(keypoints[[11, 12], 2]) >= .5:
+        return []
+    x, y, w, h = bbox
+    width, height = size
+    if w <= 0 or h <= 0 or y+h < .55:
+        return []
+    choices = []
+    for start, end in ((13, 15), (14, 16), (5, 7), (6, 8)):
+        joints = keypoints[[start, end]]
+        quality = float(min(joints[:, 2]))
+        if quality < .65:
+            continue
+        points = (joints[:, :2] - pad) / size
+        if not all(x <= px <= x+w and y <= py <= y+h and 0 <= px < 1 and 0 <= py < 1
+                   for px, py in points):
+            continue
+        dx, dy = abs(joints[1, :2] - joints[0, :2])
+        if max(dx, dy) < 12:
+            continue
+        if start in (5, 6):
+            # A horizontal arm alone also occurs in a seated person. Require
+            # an independent head-to-shoulder axis from this detection.
+            heads = keypoints[[0, 3 if start == 5 else 4]]
+            heads = [p for p in heads if p[2] >= .65 and
+                     all(lo <= n < hi for n, lo, hi in zip((p[:2]-pad)/size, (x,y), (x+w,y+h)))]
+            if not heads or w*width < 1.1*h*height:
+                continue
+            head = max(heads, key=lambda p: p[2])
+            hx, hy = abs(head[:2] - joints[0, :2])
+            if hx < 8 or hy > .7*hx or dy > .85*dx:
+                continue
+            reason = 'OCCLUDED_UPPER_BODY'
+        elif dx >= max(12., .25*w*width) and dy <= .35*dx:
+            reason = 'OCCLUDED_HORIZONTAL_SHIN'
+        else:
+            # For overlapping legs one very clear knee/ankle pair can request
+            # depth. The Pi still rejects a vertical shin in physical space.
+            other = keypoints[[14, 16] if start == 13 else [13, 15]]
+            second_leg = (min(other[:, 2]) >= .65 and
+                          all(x <= px <= x+w and y <= py <= y+h for px, py in (other[:,:2]-pad)/size))
+            if (quality < (.75 if second_leg else .85) or min(points[:, 1]) < .55
+                    or os.getenv('FLOOR_END_ON_ENABLED', 'true').lower() != 'true'):
+                continue
+            reason = 'OCCLUDED_END_ON_SHIN'
+        choices.append((quality, (start, end), points.tolist(), reason))
+    # Elbows may be outside the image. The nose must lie horizontally beyond
+    # BOTH shoulders, so a frontal upright head over two shoulders is rejected.
+    if w*width >= 1.1*h*height and min(keypoints[[0, 5, 6], 2]) >= .70:
+        head, left, right = keypoints[[0, 5, 6], :2]
+        offsets = head - np.array([left, right])
+        if (offsets[0, 0]*offsets[1, 0] > 0 and np.all(abs(offsets[:, 0]) >= 8)
+                and np.all(abs(offsets[:, 1]) <= .70*abs(offsets[:, 0]))):
+            side = (5, 6)[int(np.argmin(abs(offsets[:, 0])))]
+            points = (keypoints[[side, 0], :2]-pad)/size
+            if all(x <= px < x+w and y <= py < y+h for px, py in (keypoints[[0,5,6], :2]-pad)/size):
+                choices.append((float(min(keypoints[[0,5,6],2])), (side, 0), points.tolist(), 'OCCLUDED_HEAD_SHOULDER'))
+    return choices
 
 
 def decode_frame(data):
@@ -93,7 +154,7 @@ class PoseModel:
         if len(outputs) != 1 or outputs[0].ndim != 3 or outputs[0].shape[:2] != (1, 56):
             raise RuntimeError("Unexpected YOLO pose output")
         rows = outputs[0][0].T
-        rows = rows[(rows[:, 4] >= .4) & np.isfinite(rows).all(axis=1)
+        rows = rows[(rows[:, 4] >= .35) & np.isfinite(rows).all(axis=1)
                     & (rows[:, 2] > 0) & (rows[:, 3] > 0)]
         if not len(rows):
             return PoseBatch()
@@ -107,6 +168,12 @@ class PoseModel:
             index, remaining = remaining[0], remaining[1:]
             pose_index = None
             keypoints = rows[index, 5:].reshape(17, 3)
+            left, top = np.maximum(0., (minimums[index] - (x, y)) / (resized_width, resized_height))
+            right, bottom = np.minimum(1., (maximums[index] - (x, y)) / (resized_width, resized_height))
+            box = [float(left), float(top), float(right-left), float(bottom-top)]
+            segments = partial_body_segments(keypoints, box, (x, y), (resized_width, resized_height))
+            if rows[index, 4] < .4 and not segments:
+                continue
             if np.any(keypoints[[11, 12], 2] >= .5):
                 pose = [{"x": 0., "y": 0., "visibility": 0.} for _ in range(33)]
                 for coco, expected in LANDMARKS.items():
@@ -118,11 +185,9 @@ class PoseModel:
                 if visible_hips(pose):
                     pose_index = len(poses)
                     poses.append(pose)
-            left, top = np.maximum(0., (minimums[index] - (x, y)) / (resized_width, resized_height))
-            right, bottom = np.minimum(1., (maximums[index] - (x, y)) / (resized_width, resized_height))
             if right > left and bottom > top:
                 poses.detections.append({"pose_index": pose_index,
-                    "bbox": [float(left), float(top), float(right-left), float(bottom-top)],
+                    "bbox": box, "partial_segments": segments,
                     "confidence": float(np.clip(rows[index, 4], 0., 1.))})
             overlap = np.maximum(0, np.minimum(maximums[index], maximums[remaining])
                                  - np.maximum(minimums[index], minimums[remaining])).prod(axis=1)
@@ -146,6 +211,7 @@ class Observation:
     overlay: dict | None = None
     floor_candidates: dict = field(default_factory=dict)
     floor_candidate: dict | None = None
+    partial_track: dict | None = None
     ground_people: list = field(default_factory=list)
     observation_tracks: dict = field(default_factory=dict)
     observation_candidate: dict | None = None
@@ -237,7 +303,7 @@ def ground_people_result(poses, tracks, width, height):
     return people
 
 
-def depth_floor_candidate(state, poses, tracks, width, height, now, moving):
+def depth_floor_candidate(state, poses, tracks, width, height, now, moving, observation_seconds):
     """An end-on image is ambiguous; only depth can establish a low 3-D body.
 
     This does not set suspected_fall or bypass staff camera review. Keep a
@@ -245,7 +311,7 @@ def depth_floor_candidate(state, poses, tracks, width, height, now, moving):
     """
     current = {}
     ready = []
-    for track in tracks if not moving and os.getenv('FLOOR_END_ON_ENABLED', 'true').lower() == 'true' else ():
+    for track in tracks if os.getenv('FLOOR_END_ON_ENABLED', 'true').lower() == 'true' else ():
         if track['state'] == 'AMBIGUOUS_PERSON':
             continue
         index = track['pose_index']
@@ -275,12 +341,65 @@ def depth_floor_candidate(state, poses, tracks, width, height, now, moving):
         since = prior['since'] if continuous else now
         current[tid] = {'since': since, 'last': now, 'center': center}
         detector = state.tracker.tracks[tid]['detector']
-        if detector.floor_enabled and now-since >= detector.floor_confirm_seconds:
-            ready.append({'reason': 'END_ON_LOWER_BODY', 'confidence': .55, 'track_id': tid,
+        # This starts a depth check, so it can use the early observation window.
+        threshold = min(observation_seconds, detector.floor_confirm_seconds)
+        if detector.floor_enabled and now-since >= threshold:
+            candidate = {'reason': 'END_ON_LOWER_BODY', 'confidence': .55, 'track_id': tid,
                           'ground_confirmation_required': True, 'visual_review_eligible': False,
-                          'person': {**person, 'track_id': tid, 'tracking_revision': state.tracking_revision}})
+                          'person': {**person, 'track_id': tid, 'tracking_revision': state.tracking_revision}}
+            if moving:
+                detection = next((item for item in getattr(poses, 'detections', ())
+                                  if item['pose_index'] == index), None)
+                if detection is None or detection['confidence'] < .4:
+                    continue
+                candidate['moving_probe'] = {
+                    'continuous_duration_sec': round(now-since, 3),
+                    'person_confidence': detection['confidence'],
+                    'min_keypoint_confidence': min(float(pose[joint].get('visibility', 0.)) for joint in joints),
+                }
+            ready.append(candidate)
     state.floor_candidates = current
     return ready[0] if len(ready) == 1 else None
+
+
+def occluded_body_candidate(state, poses, width, height, now, confirm_seconds):
+    prior, state.partial_track = state.partial_track, None
+    boxes = getattr(poses, 'detections', ())
+    if len(boxes) != 1 or not boxes[0].get('partial_segments'):
+        return None
+    detection = boxes[0]
+    choices = detection['partial_segments']
+    # Keep the same visible limb when confidence ordering changes.
+    quality, side, points, reason = max(choices, key=lambda seg: (prior is not None and seg[1] == prior['side'], seg[0]))
+    continuous = (prior is not None and prior['side'] == side
+                  and 0 < now-prior['last'] <= MAX_FRAME_GAP_SECONDS
+                  and all(math.dist(a, b) <= .06 for a, b in zip(points, prior['points'])))
+    if continuous:
+        tid, since = prior['track_id'], prior['since']
+        if prior['moving'] != state.camera_moving:
+            since = now
+    else:
+        tid, since = state.tracker.next_person_id, now
+        state.tracker.next_person_id += 1
+    state.partial_track = dict(track_id=tid, since=since, last=now, points=points, side=side, moving=state.camera_moving)
+    item = state.overlay['detections'][0]
+    item['track_id'] = tid
+    if not continuous or now-since < confirm_seconds:
+        return None
+    item['state'] = 'OBSERVING'
+    if prior['last'] - since < confirm_seconds:
+        LOGGER.info('FALL_PARTIAL_DEPTH_PROBE track_id=%d reason=%s moving=%s', tid, reason, state.camera_moving)
+    roles = {'OCCLUDED_UPPER_BODY': ['shoulder', 'elbow'], 'OCCLUDED_HEAD_SHOULDER': ['shoulder', 'head']}
+    person = dict(track_id=tid, tracking_revision=state.tracking_revision, bbox=detection['bbox'],
+                  image_width=width, image_height=height,
+                  keypoint_roles=roles.get(reason, ['knee', 'ankle']),
+                  keypoints=[dict(x=x, y=y) for x, y in points])
+    probe = dict(reason=reason, track_id=tid, person=person, confidence=.55,
+                 ground_confirmation_required=True, visual_review_eligible=False)
+    if state.camera_moving:
+        probe['moving_probe'] = dict(continuous_duration_sec=round(now-since, 3),
+                                    min_keypoint_confidence=quality, person_confidence=detection['confidence'])
+    return probe
 
 
 def early_observation_candidate(state, poses, tracks, width, height, now, confirm_seconds):
@@ -336,11 +455,10 @@ def early_observation_candidate(state, poses, tracks, width, height, now, confir
                       'visual_quality': {'person_confidence': detection['confidence'],
                                          'min_keypoint_confidence': min(qualities),
                                          'ground_confirmation_required': True}})
-    # An end-on leg view cannot establish a horizontal axis from RGB. Retain
-    # the existing longer, stationary-only candidate gate rather than causing
-    # every pair of standing legs to pause a moving robot.
-    end_on = state.floor_candidate
-    if end_on is not None and end_on['track_id'] not in current:
+    # A moving end-on view is sent only as a depth probe. Pi must verify its
+    # height before offering a motion hold, even if the RGB track is stable.
+    end_on = state.floor_candidate if not state.camera_moving else None
+    if end_on is not None and end_on['reason'] == 'END_ON_LOWER_BODY' and end_on['track_id'] not in current:
         tid = end_on['track_id']
         prior = state.floor_candidates.get(tid)
         track = next((item for item in tracks if item['person_id'] == tid), None)
@@ -428,7 +546,17 @@ class FallService:
             state.overlay = overlay_result(poses, tracks, width, height, captured_at, camera_moving)
             state.overlay['tracking_revision'] = state.tracking_revision
             state.ground_people = ground_people_result(poses, tracks, width, height)
-            state.floor_candidate = depth_floor_candidate(state, poses, tracks, width, height, sample_at, camera_moving)
+            previous_floor = state.floor_candidate
+            floor = depth_floor_candidate(
+                state, poses, tracks, width, height, sample_at, camera_moving, self.observation_confirm_seconds)
+            if os.getenv('FLOOR_POSTURE_ENABLED', 'true').lower() == 'true':
+                partial = occluded_body_candidate(state, poses, width, height, sample_at, self.observation_confirm_seconds)
+                floor = floor or partial
+            state.floor_candidate = floor
+            if (camera_moving and floor is not None and
+                    (previous_floor is None or floor['track_id'] != previous_floor['track_id'])):
+                LOGGER.info('FALL_MOVING_DEPTH_PROBE track_id=%d revision=%s duration_sec=%.3f',
+                            floor['track_id'], state.tracking_revision, floor['moving_probe']['continuous_duration_sec'])
             previous = state.observation_candidate
             candidate = early_observation_candidate(
                 state, poses, tracks, width, height, sample_at, self.observation_confirm_seconds)
@@ -446,11 +574,13 @@ class FallService:
             state.received_at = received_at
             state.digest = digest
             state.sample_at = sample_at
+            previous_person = state.person
             state.person = None
             state.visual_review_eligible = False
             # A static-posture suspicion is current-frame evidence, not a
             # sticky event that can be attached to another person's later image.
-            transition_visible = any(track["state"] == "SUSPECTED_FALL" for track in tracks)
+            transition_tracks = [track for track in tracks if track["state"] == "SUSPECTED_FALL"]
+            transition_visible = bool(transition_tracks)
             if state.detection_kind == "PERSON_ON_FLOOR" or (
                     state.detection_kind == "FALL_TRANSITION" and not transition_visible):
                 state.confidence, state.detection_kind = None, None
@@ -474,6 +604,12 @@ class FallService:
                     LOGGER.warning("FALL_RGB_SUSPICION kind=%s track_id=%d body_model=%s depth_points=%s "
                                    "visual_review_eligible=%s", state.detection_kind, trigger["person_id"],
                                    metrics["body_model"], state.person is not None, state.visual_review_eligible)
+            elif (state.detection_kind == "FALL_TRANSITION" and previous_person is not None
+                  and len(transition_tracks) == 1 and transition_tracks[0]['person_id'] == previous_person['track_id']):
+                track = transition_tracks[0]
+                state.person = person_geometry(poses, track['pose_index'], width, height, track['metrics']['depth_joints'])
+                if state.person is not None:
+                    state.person.update(track_id=track['person_id'], tracking_revision=state.tracking_revision)
             elif floor_tracks and state.detection_kind != "FALL_TRANSITION":
                 state.confidence = max(track["metrics"]["confidence"] for track in floor_tracks)
                 state.detection_kind = "PERSON_ON_FLOOR"
@@ -519,7 +655,8 @@ def result(confidence, person=None, detection_kind=None, overlay=None, visual_re
     if overlay is not None:
         value["overlay"] = overlay
     if floor_candidate is not None and confidence is None:
-        value["floor_candidate"] = floor_candidate
+        key = "moving_floor_candidate" if "moving_probe" in floor_candidate else "floor_candidate"
+        value[key] = floor_candidate
     return value
 
 
